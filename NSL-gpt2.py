@@ -7,6 +7,10 @@ import time
 import math
 torch.set_printoptions(8)
 
+# KV cache，用于存储每一层的 key 和 value
+# 结构为 [layer_idx][ ] 其中 0 为 key cache, 1 为 value cache
+kv_cache = None
+
 def gelu(x):
     """
         Task: Use the torch API to implement the approximate calculation formula of the `GELU`
@@ -49,7 +53,7 @@ def layer_norm(x, g_b, eps:float = 1e-5):
     mean = torch.mean(x, dim=-1, keepdim=True)
     # 计算方差
     variance = torch.var(x, dim=-1, keepdim=True, unbiased=False)
-    # 对x进行标准化
+    # 对 x 进行标准化
     x_normalized = (x - mean) / torch.sqrt(variance + eps)
 
     return g * x_normalized + b
@@ -95,26 +99,25 @@ def attention(q, k, v, mask):  # [n_q, d_k], [n_k, d_k], [n_k, d_v], [n_q, n_k] 
         Paper: https://arxiv.org/abs/1706.03762
         Input: 
             q: Tensor
-            k: Tensor
-            v: Tensor
+            k: Tensor (可能包含历史的 key)
+            v: Tensor (可能包含历史的 value)
             mask: Tensor
             mlp: dictionary that load from gpt2 weight. w_b1 and w_b2 are the params of two linear layer
         Output: Tensor
     """
-    
-    
-    # 获取k的维度
+
+    # 获取 k 的维度
     d_k = k.shape[-1]
     # 计算注意力分数
     scores = (q @ k.transpose(-2, -1)) / math.sqrt(d_k)
     # 应用掩码
     scores = scores + mask
-    # 应用softmax
+    # 应用 softmax
     attention_weights = softmax(scores)
 
     return attention_weights @ v
 
-def mha(x, attn, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
+def mha(x, attn, n_head, layer_idx=None, use_cache=False):  # [n_seq, n_embd] -> [n_seq, n_embd]
     """
         Task: Complete the code of the multi-head attention
         
@@ -122,8 +125,12 @@ def mha(x, attn, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
             x: Tensor
             attn: dictionary that load from gpt2 weight. c_attn and c_proj are the params of two linear layer
             n_head: number of head
+            layer_idx: 当前层的索引，用于访问 KV cache
+            use_cache: 是否使用 KV cache
         Output: Tensorying multi-head attention and linear transformation, shape [n_seq, n_embd].
     """
+    global kv_cache
+    
     c_attn, c_proj = attn['c_attn'], attn['c_proj']
     # qkv projection
     x = linear(x, c_attn)  # [n_seq, n_embd] -> [n_seq, 3*n_embd]
@@ -134,10 +141,23 @@ def mha(x, attn, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
         Notes: [n_seq, 3*n_embd] -> 3 * [n_seq, n_embd]
     """
     qkv = torch.split(x, x.shape[-1] // 3, dim=-1)
+    q, k, v = qkv[0], qkv[1], qkv[2]
+    
+    # KV cache: 如果使用 cache，则拼接历史 k 和 v
+    if use_cache and kv_cache is not None and layer_idx is not None:
+        if kv_cache[layer_idx][0] is not None:
+            # 拼接历史的 key 和 value
+            k = torch.cat([kv_cache[layer_idx][0], k], dim=0)
+            v = torch.cat([kv_cache[layer_idx][1], v], dim=0)
+        # 更新 cache
+        kv_cache[layer_idx][0] = k
+        kv_cache[layer_idx][1] = v
 
     # Split into heads
-    qkv_heads = [qkv_part.chunk(n_head, dim=-1) for qkv_part in qkv]  # 3 * [n_seq, n_embd] -> 3 * n_head * [n_seq, n_embd/n_head]
-    qkv_heads = list(zip(*qkv_heads))  # [3, n_head, n_seq, n_embd/n_head]
+    q_heads = q.chunk(n_head, dim=-1)
+    k_heads = k.chunk(n_head, dim=-1)
+    v_heads = v.chunk(n_head, dim=-1)
+    qkv_heads = list(zip(q_heads, k_heads, v_heads))  # [n_head, 3, n_seq, n_embd/n_head]
 
     # Causal mask to hide future inputs from being attended to
     """
@@ -149,9 +169,18 @@ def mha(x, attn, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
             |...  ...  ... ...  ... | 
             | 0    0    0  ...   0  |
         Mask is a tensor whose dimension is [n_seq, n_seq]
+        
+        当使用 cache 时，mask 矩阵的构建需要考虑历史长度
     """
-    n_seq = x.shape[0]
-    causal_mask = torch.triu(torch.ones(n_seq, n_seq) * float('-inf'), diagonal=1)
+    n_seq_q = q.shape[0]  # 当前查询序列长度
+    n_seq_k = k.shape[0]  # key 序列长度（包含历史）
+    
+    if use_cache and n_seq_q == 1:
+        # 推理阶段，每次只处理一个新 token，不需要遮挡
+        causal_mask = torch.zeros(n_seq_q, n_seq_k)
+    else:
+        # 训练阶段或首次推理，构建完整的下三角矩阵
+        causal_mask = torch.triu(torch.ones(n_seq_q, n_seq_k) * float('-inf'), diagonal=n_seq_k - n_seq_q + 1)
 
     # Perform attention over each head
     out_heads = [attention(q, k, v, causal_mask) for q, k, v in qkv_heads]  # n_head * [n_seq, n_embd/n_head]
@@ -169,11 +198,11 @@ def mha(x, attn, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
     return x
 
 
-def transformer_block(x, block, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
+def transformer_block(x, block, n_head, layer_idx=None, use_cache=False):  # [n_seq, n_embd] -> [n_seq, n_embd]
     mlp, attn, ln_1, ln_2 = block['mlp'], block['attn'], block['ln_1'], block['ln_2']
     
     # multi-head causal self attention
-    x = x + mha(layer_norm(x, ln_1), attn, n_head=n_head)  # [n_seq, n_embd] -> [n_seq, n_embd]
+    x = x + mha(layer_norm(x, ln_1), attn, n_head=n_head, layer_idx=layer_idx, use_cache=use_cache)  # [n_seq, n_embd] -> [n_seq, n_embd]
 
     # position-wise feed forward network
     x = x + ffn(layer_norm(x, ln_2), mlp)  # [n_seq, n_embd] -> [n_seq, n_embd]
@@ -181,15 +210,31 @@ def transformer_block(x, block, n_head):  # [n_seq, n_embd] -> [n_seq, n_embd]
     return x
 
 
-def gpt2(inputs, params, n_head):  # [n_seq] -> [n_seq, n_vocab]
+def gpt2(inputs, params, n_head, use_cache=False):  # [n_seq] -> [n_seq, n_vocab]
+    """
+    增加 use_cache 参数
+        当 use_cache=True 时:
+            如果是 prefill 第一次调用，inputs 是完整的 prompt
+            如果是 decode 后续调用，inputs 只包含最新生成的 token
+    """
+    global kv_cache
+    
     wte, wpe, blocks, ln_f = params['wte'], params['wpe'], params['blocks'], params['ln_f']
-    # token + positional embeddings
-    x = wte[inputs] + wpe[range(len(inputs))]  # [n_seq] -> [n_seq, n_embd]
+    
+    # 使用 cache 时的位置编码处理
+    if use_cache and kv_cache is not None and kv_cache[0][0] is not None:
+        # decode 阶段: 只处理新 token
+        current_pos = kv_cache[0][0].shape[0]  # 已缓存的序列长度
+        x = wte[inputs] + wpe[current_pos:current_pos + len(inputs)]
+    else:
+        # prefill 阶段或不使用 cache: 正常处理
+        x = wte[inputs] + wpe[range(len(inputs))]  # [n_seq] -> [n_seq, n_embd]
     
     x = torch.Tensor(x)
+    
     # forward pass through n_layer transformer blocks
-    for block in blocks:
-        x = transformer_block(x, block, n_head=n_head)  # [n_seq, n_embd] -> [n_seq, n_embd]
+    for layer_idx, block in enumerate(blocks):
+        x = transformer_block(x, block, n_head=n_head, layer_idx=layer_idx, use_cache=use_cache)  # [n_seq, n_embd] -> [n_seq, n_embd]
 
     # projection to vocab
     x = layer_norm(x, ln_f)  # [n_seq, n_embd] -> [n_seq, n_embd]
@@ -198,11 +243,26 @@ def gpt2(inputs, params, n_head):  # [n_seq] -> [n_seq, n_vocab]
 
 def generate(inputs, params, n_head, n_tokens_to_generate):
     from tqdm import tqdm
-
-    for _ in tqdm(range(n_tokens_to_generate), "generating"):  # auto-regressive decode loop
-        logits = gpt2(inputs, params, n_head=n_head)  # model forward pass
-        next_id = np.argmax(logits[-1])  # greedy sampling
-        inputs.append(int(next_id))  # append prediction to input
+    global kv_cache
+    
+    # 初始化 KV cache
+    n_layers = len(params['blocks'])
+    kv_cache = [[None, None] for _ in range(n_layers)]  # 每层包含 [key_cache, value_cache]
+    
+    # Prefill: 处理初始 prompt
+    logits = gpt2(inputs, params, n_head=n_head, use_cache=True)
+    next_id = np.argmax(logits[-1])
+    inputs.append(int(next_id))
+    
+    # Decode: 逐个生成 token
+    for _ in tqdm(range(n_tokens_to_generate - 1), "generating"):
+        # 只输入最新的 token
+        logits = gpt2([inputs[-1]], params, n_head=n_head, use_cache=True)
+        next_id = np.argmax(logits[-1])
+        inputs.append(int(next_id))
+    
+    # 清理 cache
+    kv_cache = None
 
     return inputs[len(inputs) - n_tokens_to_generate :]  # only return generated ids
 
